@@ -1,5 +1,6 @@
 import streamlit as st
 import openai
+import google.generativeai as genai
 import json
 from pptx import Presentation
 from pptx.util import Cm
@@ -16,7 +17,7 @@ TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "템플
 # ── 세션 상태 ─────────────────────────────────────────────
 _def = {
     "first_visit": True, "show_example": True,
-    "api_key": "", "model": "gpt-4o-mini", "user_text": "", "occurrence_type": "최초",
+    "api_key": "", "google_api_key": "", "model": "gpt-4o-mini", "user_text": "", "occurrence_type": "최초",
     "extracted_data": None, "edit_mode": {}, "ppt_bytes": None, "step": "input",
 }
 for k, v in _def.items():
@@ -85,9 +86,15 @@ FIELDS = [
 ]
 
 
-# ── OpenAI 호출 ───────────────────────────────────────────
+OPENAI_MODELS  = ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"]
+GEMINI_MODELS  = ["gemini-1.5-pro", "gemini-1.5-flash"]
+ALL_MODELS     = OPENAI_MODELS + GEMINI_MODELS
+
+def _is_gemini(model: str) -> bool:
+    return model in GEMINI_MODELS
+
+# ── AI 호출 (OpenAI / Gemini 공통) ───────────────────────
 def extract_report_data(text: str, occurrence_type: str, api_key: str, model: str = "gpt-4o-mini") -> dict:
-    client = openai.OpenAI(api_key=api_key)
     today = datetime.now().strftime("%Y-%m-%d")
     prompt = f"""당신은 제조 현장 공정이상보고서 작성 전문가입니다.
 구어체 텍스트를 분석해 보고서 항목을 추출하세요.
@@ -148,13 +155,23 @@ def extract_report_data(text: str, occurrence_type: str, api_key: str, model: st
 }}
 JSON만 출력하세요."""
 
-    resp = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.3,
-        response_format={"type": "json_object"},
-    )
-    return json.loads(resp.choices[0].message.content)
+    if _is_gemini(model):
+        genai.configure(api_key=api_key)
+        gm = genai.GenerativeModel(
+            model,
+            generation_config={"response_mime_type": "application/json", "temperature": 0.3},
+        )
+        resp = gm.generate_content(prompt)
+        return json.loads(resp.text)
+    else:
+        client = openai.OpenAI(api_key=api_key)
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+            response_format={"type": "json_object"},
+        )
+        return json.loads(resp.choices[0].message.content)
 
 
 # ── 템플릿 셀 텍스트 업데이트 ───────────────────────────────
@@ -418,34 +435,60 @@ if not os.path.exists(TEMPLATE_PATH):
     st.error(f"❌ 템플릿 파일을 찾을 수 없습니다: `{TEMPLATE_PATH}`")
     st.stop()
 
-# API 키
-with st.expander("🔑 OpenAI API 키 설정", expanded=not bool(st.session_state.api_key)):
-    ck, cs = st.columns([5, 1])
-    with ck:
-        raw = st.text_input("API Key", type="password", value=st.session_state.api_key,
-                            placeholder="sk-proj-...", label_visibility="collapsed")
-    with cs:
-        st.markdown("&nbsp;&nbsp;✅ **설정됨**" if raw else "&nbsp;&nbsp;⚠️ **미설정**",
-                    unsafe_allow_html=True)
-    if raw != st.session_state.api_key:
-        st.session_state.api_key = raw
-        st.rerun()
+# ── API 키 & 모델 설정 ────────────────────────────────────
+_active_key = (st.session_state.google_api_key if _is_gemini(st.session_state.model)
+               else st.session_state.api_key)
+with st.expander("🔑 AI 모델 & API 키 설정", expanded=not bool(_active_key)):
 
     model_choice = st.selectbox(
         "사용 모델",
-        ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"],
-        index=["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"].index(st.session_state.model)
-               if st.session_state.model in ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"] else 0,
-        help="gpt-4o-mini: 빠르고 저렴 / gpt-4o: 고품질 (접근 권한 필요) / gpt-3.5-turbo: 기본",
+        ALL_MODELS,
+        index=ALL_MODELS.index(st.session_state.model) if st.session_state.model in ALL_MODELS else 0,
+        help=(
+            "OpenAI — gpt-4o-mini: 빠르고 저렴 | gpt-4o: 고품질 | gpt-3.5-turbo: 기본\n"
+            "Google — gemini-1.5-pro: 고품질 | gemini-1.5-flash: 빠름"
+        ),
+        format_func=lambda m: (
+            f"🟢 {m}  (Google Gemini)" if m in GEMINI_MODELS else f"🔵 {m}  (OpenAI)"
+        ),
     )
     if model_choice != st.session_state.model:
         st.session_state.model = model_choice
         st.rerun()
 
-    if not st.session_state.api_key:
-        st.warning("API 키를 입력해야 보고서를 생성할 수 있습니다.")
+    if _is_gemini(st.session_state.model):
+        ck, cs = st.columns([5, 1])
+        with ck:
+            g_raw = st.text_input("Google AI API Key", type="password",
+                                  value=st.session_state.google_api_key,
+                                  placeholder="AIza...", label_visibility="collapsed")
+        with cs:
+            st.markdown("&nbsp;&nbsp;✅ **설정됨**" if g_raw else "&nbsp;&nbsp;⚠️ **미설정**",
+                        unsafe_allow_html=True)
+        if g_raw != st.session_state.google_api_key:
+            st.session_state.google_api_key = g_raw
+            st.rerun()
+        st.caption("Google AI Studio → [aistudio.google.com](https://aistudio.google.com) 에서 API 키 발급")
+        if not st.session_state.google_api_key:
+            st.warning("Google API 키를 입력해야 보고서를 생성할 수 있습니다.")
+        else:
+            st.success(f"API 키 설정 완료! (모델: {st.session_state.model})")
     else:
-        st.success(f"API 키 설정 완료! (모델: {st.session_state.model})")
+        ck, cs = st.columns([5, 1])
+        with ck:
+            raw = st.text_input("OpenAI API Key", type="password",
+                                value=st.session_state.api_key,
+                                placeholder="sk-proj-...", label_visibility="collapsed")
+        with cs:
+            st.markdown("&nbsp;&nbsp;✅ **설정됨**" if raw else "&nbsp;&nbsp;⚠️ **미설정**",
+                        unsafe_allow_html=True)
+        if raw != st.session_state.api_key:
+            st.session_state.api_key = raw
+            st.rerun()
+        if not st.session_state.api_key:
+            st.warning("OpenAI API 키를 입력해야 보고서를 생성할 수 있습니다.")
+        else:
+            st.success(f"API 키 설정 완료! (모델: {st.session_state.model})")
 
 st.divider()
 
@@ -487,8 +530,10 @@ if st.session_state.step == "input":
     st.divider()
     b1, b2, _ = st.columns([2, 1, 5])
     with b1:
+        _has_key = (st.session_state.google_api_key if _is_gemini(st.session_state.model)
+                    else st.session_state.api_key)
         go = st.button("🤖 보고서 만들기", type="primary", use_container_width=True,
-                       disabled=not st.session_state.api_key)
+                       disabled=not _has_key)
     with b2:
         if st.button("예시 보기", use_container_width=True):
             st.session_state.show_example = True
@@ -501,7 +546,9 @@ if st.session_state.step == "input":
         else:
             with st.spinner("⏳ AI가 보고서 항목을 분석하고 있습니다..."):
                 try:
-                    result = extract_report_data(user_text, occ, st.session_state.api_key, st.session_state.model)
+                    use_key = (st.session_state.google_api_key if _is_gemini(st.session_state.model)
+                               else st.session_state.api_key)
+                    result = extract_report_data(user_text, occ, use_key, st.session_state.model)
                     result = {
                         k: ("\n".join(v) if isinstance(v, list) else str(v or ""))
                         for k, v in result.items()
@@ -511,7 +558,7 @@ if st.session_state.step == "input":
                     st.session_state.step = "preview"
                     st.rerun()
                 except openai.AuthenticationError:
-                    st.error("❌ API 키가 올바르지 않습니다.")
+                    st.error("❌ OpenAI API 키가 올바르지 않습니다.")
                 except openai.RateLimitError:
                     st.error("❌ API 사용 한도 초과. 잠시 후 다시 시도해 주세요.")
                 except Exception as e:
